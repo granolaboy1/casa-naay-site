@@ -91,6 +91,7 @@
   .loader { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(7, 8, 11, 0.35); transition: opacity 1.2s var(--ease-out); z-index: 5; }
   .loader.is-done { opacity: 0; pointer-events: none; }
   .loader span { font-size: 13px; color: var(--muted); }
+  .buf { position: absolute; right: clamp(18px, 5vw, 72px); bottom: clamp(28px, 6vh, 56px); z-index: 4; font-size: 12px; color: var(--muted); opacity: 0; transition: opacity 400ms var(--ease-out); pointer-events: none; text-shadow: var(--film-shadow); }
 
   /* sections */
   section.block { padding: clamp(80px, 12vw, 160px) clamp(18px, 5vw, 72px); max-width: 1320px; margin: 0 auto; }
@@ -201,6 +202,7 @@
       <canvas class="film" aria-hidden="true"></canvas>
       <div class="shade" aria-hidden="true"></div>
       <div class="loader" aria-hidden="true"><span>Carregando a casa…</span></div>
+      <div class="buf" aria-hidden="true">carregando</div>
 
       <div class="hero">
         <h1 data-c-html="heroTitle"></h1>
@@ -311,53 +313,143 @@ const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const smooth = (a, b, x) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 const pad3 = (i) => String(i + 1).padStart(3, '0');
-const conn = navigator.connection || {};
-const SLOW = !!(conn.saveData || /(^|slow-)2g|3g/.test(conn.effectiveType || ''));
+// escreve um estilo só quando o valor muda (evita recalcular a página a cada quadro)
+const css = (el, prop, v) => { const c = el._css || (el._css = {}); if (c[prop] !== v) { c[prop] = v; el.style[prop] = v; } };
+// um único laço de animação para a página inteira; cada parte se registra aqui
+const loops = [];
+let lastT = performance.now();
+const frame = (now) => { const dt = Math.min(64, now - lastT); lastT = now; for (const f of loops) f(now, dt); requestAnimationFrame(frame); };
+requestAnimationFrame(frame);
+// suavização da câmera independente da taxa de quadros da tela (60 ou 120 Hz)
+const follow = (cur, target, dt) => (reduce ? target : cur + (target - cur) * (1 - Math.pow(1 - 0.09, dt / 16.67)));
 
-/* Sequência de quadros: carrega do grosso para o fino, troca de corte (d/m) ao girar o aparelho,
-   e em conexão lenta baixa só metade dos quadros (o vizinho mais próximo cobre o resto). */
-function frameStore(count, dir, onLoad) {
-  const st = { frames: new Array(count), set: null, gen: 0, loaded: 0 };
+/* Geometria medida uma vez (e de novo só quando a página muda de tamanho).
+   O progresso usa a altura do palco fixo, não innerHeight: no celular a barra de endereço
+   some e reaparece durante a rolagem e mudaria o cálculo, dando um tranco na câmera. */
+const geo = new Map();
+const measure = () => geo.forEach((g, stage) => {
+  const r = stage.getBoundingClientRect();
+  g.top = r.top + scrollY; g.h = stage.offsetHeight; g.pinH = g.pin.offsetHeight;
+});
+const track = (stage) => { const g = { pin: stage.querySelector('.pin'), top: 0, h: 1, pinH: 1 }; geo.set(stage, g); measure(); return g; };
+const progressOf = (g) => clamp((scrollY - g.top) / Math.max(1, g.h - g.pinH), 0, 1);
+new ResizeObserver(() => measure()).observe(document.body);
+addEventListener('load', measure);
+
+/* Sequência de quadros sem travar:
+   - baixa os arquivos na ordem de quem está mais perto da câmera (à frente primeiro);
+   - decodifica fora da linha principal (createImageBitmap) só uma janela de quadros em volta
+     da câmera, e libera os que ficaram para trás — memória baixa até em celular simples;
+   - o desenho nunca espera decodificação: se o próximo quadro não está pronto, a câmera
+     segura no último pronto e segue assim que ele chegar (nunca pula nem volta). */
+const SRC = { d: [1920, 1080], m: [720, 1280] };
+const MAX_STEP = 2;                            // quadros por quadro de tela (60 Hz), no máximo
+function frameStore(count, dir, onFetch) {
+  const AHEAD = 28, BEHIND = 6, FETCHERS = 6, DECODERS = 3;
+  const st = { set: null, gen: 0, fetched: 0, prefix: 0, focus: 0, dirn: 1 };
+  let blobs, state, bmps, decoding;            // state: 0 nada, 1 baixando, 2 baixado
   st.want = () => (innerWidth / innerHeight < 0.8 ? 'm' : 'd');
+  const decode = (blob) => (window.createImageBitmap
+    ? createImageBitmap(blob)
+    : new Promise((res, rej) => { const im = new Image(); im.onload = () => im.decode().then(() => res(im), () => res(im)); im.onerror = rej; im.src = URL.createObjectURL(blob); }));
+  const next = () => {                         // próximo arquivo a baixar: perto da câmera, à frente primeiro
+    let best = -1, bs = Infinity;
+    for (let i = 0; i < count; i++) {
+      if (state[i]) continue;
+      const d = i - st.focus, sc = d * st.dirn >= 0 ? Math.abs(d) : Math.abs(d) * 4;
+      if (sc < bs) { bs = sc; best = i; }
+    }
+    return best;
+  };
   st.start = () => {
     const set = st.want();
     if (set === st.set) return;
+    if (bmps) bmps.forEach((b) => b.close && b.close());
     st.set = set; const gen = ++st.gen;
-    st.frames = new Array(count); st.loaded = 0;
-    const order = [], seen = new Set();
-    const push = (i) => { if (i >= 0 && i < count && !seen.has(i)) { seen.add(i); order.push(i); } };
-    push(0); for (let s = 32; s >= (SLOW ? 2 : 1); s /= 2) for (let i = 0; i < count; i += s) push(i); push(count - 1);
-    const load = (i) => new Promise((res) => {
-      const im = new Image(); im.decoding = 'async';
-      im.onload = () => { if (gen === st.gen) { st.frames[i] = im; st.loaded++; onLoad(i); } res(); };
-      im.onerror = res; im.src = `${dir}/${set}/f${pad3(i)}.webp`;
-    });
-    const worker = async () => { while (order.length && gen === st.gen) await load(order.shift()); };
-    for (let k = 0; k < (SLOW ? 2 : 5); k++) worker();
+    blobs = new Array(count); state = new Uint8Array(count); bmps = new Map(); decoding = new Set(); st.fetched = 0; st.prefix = 0;
+    const get = async (i, tries = 2) => {
+      try { const r = await fetch(`${dir}/${set}/f${pad3(i)}.webp`); if (!r.ok) throw 0; return await r.blob(); }
+      catch (e) { if (tries > 1) return get(i, tries - 1); return null; }
+    };
+    const worker = async () => {
+      while (gen === st.gen) {
+        const i = next(); if (i < 0) return;
+        state[i] = 1;
+        const b = await get(i);
+        if (gen !== st.gen) return;
+        if (b) { blobs[i] = b; state[i] = 2; st.fetched++; while (st.prefix < count && state[st.prefix] === 2) st.prefix++; onFetch && onFetch(i); st.pump(); }
+        else state[i] = 0, await new Promise((r) => setTimeout(r, 1500));
+      }
+    };
+    for (let k = 0; k < FETCHERS; k++) worker();
   };
-  st.near = (i) => { const f = st.frames; if (f[i]) return f[i]; for (let k = 1; k < count; k++) { if (f[i - k]) return f[i - k]; if (f[i + k]) return f[i + k]; } return null; };
+  const inWin = (i) => (st.dirn >= 0 ? i >= st.focus - BEHIND && i <= st.focus + AHEAD : i >= st.focus - AHEAD && i <= st.focus + BEHIND);
+  st.pump = () => {                            // decodifica o que falta na janela, libera o que saiu dela
+    if (!bmps) return;
+    bmps.forEach((b, i) => { if (!inWin(i)) { b.close && b.close(); bmps.delete(i); } });
+    const gen = st.gen;
+    for (let k = 0; k <= AHEAD && decoding.size < DECODERS; k++) {
+      for (const i of [st.focus + k * st.dirn, st.focus - k * st.dirn]) {
+        if (i < 0 || i >= count || !blobs[i] || bmps.has(i) || decoding.has(i) || !inWin(i) || decoding.size >= DECODERS) continue;
+        decoding.add(i);
+        decode(blobs[i]).then((b) => {
+          decoding.delete(i);
+          if (gen !== st.gen || !inWin(i)) { b.close && b.close(); } else { b._i = i; bmps.set(i, b); }
+          st.pump();
+        }, () => { decoding.delete(i); });
+      }
+    }
+  };
+  st.aim = (pos, dirn) => {                    // diz onde a câmera quer ir
+    const f = clamp(Math.floor(pos), 0, count - 1);
+    if (f !== st.focus || (dirn && dirn !== st.dirn)) { st.focus = f; if (dirn) st.dirn = dirn; st.pump(); }
+  };
+  st.get = (i) => (bmps ? bmps.get(i) : null);
+  // quão longe a câmera pode ir de `from` em direção a `to` passando só por quadros prontos
+  st.reach = (from, to) => {
+    // primeiro quadro: vai direto quando o destino estiver pronto
+    if (from < 0) { const f = clamp(Math.floor(to), 0, count - 1); return st.get(f) ? (st.get(f + 1) ? to : f) : -1; }
+    const a = Math.floor(from);
+    if (to >= from) {
+      let i = a;
+      while (i < Math.floor(to) && st.get(i + 1)) i++;
+      if (i < Math.floor(to)) return Math.max(from, i);                    // segura no último pronto
+      return Math.floor(to) + 1 < count && !st.get(Math.floor(to) + 1) ? Math.floor(to) : to;
+    }
+    let i = a;
+    while (i > Math.floor(to) && st.get(i - 1)) i--;
+    return i > Math.floor(to) ? Math.min(from, i) : to;
+  };
   return st;
 }
 function canvasPainter(canvas, store, count) {
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false });
   const p = { shown: -1 };
-  p.size = () => { const d = Math.min(devicePixelRatio || 1, 2); canvas.width = Math.round(canvas.clientWidth * d); canvas.height = Math.round(canvas.clientHeight * d); };
-  const cover = (img, a) => { const w = canvas.width, h = canvas.height, s = Math.max(w / img.naturalWidth, h / img.naturalHeight), dw = img.naturalWidth * s, dh = img.naturalHeight * s; ctx.globalAlpha = a; ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh); ctx.globalAlpha = 1; };
-  p.paint = (pos) => {
-    const i = Math.floor(pos), f = pos - i, a = store.near(i); if (!a) return;
-    cover(a, 1);
-    const b = store.frames[Math.min(count - 1, i + 1)];
-    if (b && f > 0.02) cover(b, f);       // mistura de subquadro: rolagem lenta continua fluida
-    p.shown = pos;
+  // resolução do canvas = resolução real dos quadros na tela (nunca maior): menos pixels para pintar
+  p.size = () => {
+    const [sw, sh] = SRC[store.set || store.want()];
+    const cw = canvas.clientWidth || 1, ch = canvas.clientHeight || 1;
+    const d = clamp(Math.min(sw / cw, sh / ch), 1, Math.min(devicePixelRatio || 1, 2));
+    canvas.width = Math.round(cw * d); canvas.height = Math.round(ch * d);
+    ctx.imageSmoothingQuality = 'high';
   };
+  const cover = (img, a) => {
+    const w = canvas.width, h = canvas.height, iw = img.width || img.naturalWidth, ih = img.height || img.naturalHeight;
+    const s = Math.max(w / iw, h / ih), dw = iw * s, dh = ih * s;
+    ctx.globalAlpha = a; ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh); ctx.globalAlpha = 1;
+  };
+  p.paint = (pos) => {
+    const i = Math.floor(pos), f = pos - i, a = store.get(i); if (!a) return false;
+    cover(a, 1);
+    const b = store.get(Math.min(count - 1, i + 1));
+    if (b && f > 0.02) cover(b, f);       // mistura de subquadro: rolagem lenta continua fluida
+    p.shown = b || f <= 0.02 ? pos : i;
+    return true;
+  };
+  p.repaint = () => { if (p.shown >= 0) { const s = p.shown; p.shown = -1; p.paint(s) || (p.shown = s); } };
   return p;
 }
 const header = document.querySelector('.top');
-const filmStages = [...document.querySelectorAll('#film, #condominio')];
-const headerTick = () => {
-  const over = filmStages.some((s) => { const r = s.getBoundingClientRect(); return r.top < 72 && r.bottom > 72; });
-  header.classList.toggle('is-film', over);
-};
 
 /* ===== Filme da casa ===== */
 (async function film() {
@@ -370,23 +462,21 @@ const headerTick = () => {
   catch (e) { pin.style.backgroundImage = 'url(frames/d/f001.webp)'; stage.style.height = '100svh'; done(); return; }
 
   const COUNT = meta.count, CUM = meta.cum;
+  const g = track(stage);
   const canvas = stage.querySelector('.film');
   const hero = stage.querySelector('.hero');
   const room = stage.querySelector('.room');
   const rName = room.querySelector('.room__name'), rNote = room.querySelector('.room__note');
   const finale = stage.querySelector('.finale');
   const apron = stage.querySelector('.apron');
-  const ready = Math.ceil(COUNT / (SLOW ? 32 : 16));
-  let painter;
-  const store = frameStore(COUNT, 'frames', (i) => {
-    if (painter.shown < 0 || Math.floor(painter.shown) === i) painter.paint(Math.max(0, painter.shown));
-    if (store.loaded >= ready) done();
-  });
-  painter = canvasPainter(canvas, store, COUNT);
-  painter.size();
-  store.start();
-  setTimeout(done, 8000);
-  let rt; new ResizeObserver(() => { painter.size(); painter.paint(Math.max(0, painter.shown)); clearTimeout(rt); rt = setTimeout(store.start, 250); }).observe(canvas);
+  const buf = stage.querySelector('.buf');
+  // o filme só libera quando o começo (piscina e entrada) já está baixado em sequência
+  const READY = Math.min(COUNT, 40);
+  const store = frameStore(COUNT, 'frames', () => { if (store.prefix >= READY) done(); });
+  const painter = canvasPainter(canvas, store, COUNT);
+  store.start(); painter.size();
+  setTimeout(done, 9000);
+  let rt; new ResizeObserver(() => { painter.size(); painter.repaint(); clearTimeout(rt); rt = setTimeout(() => { store.start(); painter.size(); }, 250); }).observe(canvas);
 
   // distância (0–1) -> posição fracionária no filme, pela tabela de movimento: velocidade constante
   const frameAt = (dist) => {
@@ -398,35 +488,42 @@ const headerTick = () => {
   const HOLD_IN = 0.07, HOLD_OUT = 0.88;
   const distOf = (p) => clamp((p - HOLD_IN) / (HOLD_OUT - HOLD_IN), 0, 1);   // linear = velocidade constante
 
-  let cur = 0, lastRoom = -1;
-  const progress = () => { const r = stage.getBoundingClientRect(); return clamp(-r.top / (r.height - innerHeight), 0, 1); };
-  const tick = () => {
-    headerTick();
-    const target = progress();
-    cur = reduce ? target : cur + (target - cur) * 0.09;
+  let cur = 0, lastRoom = -1, heldSince = 0;
+  loops.push((now, dt) => {
+    const y = scrollY, filmOn = y + 72 >= g.top && y + 72 < g.top + g.h;
+    const target = progressOf(g);
+    cur = follow(cur, target, dt);
     if (Math.abs(target - cur) < 0.00005) cur = target;
+    const visible = y < g.top + g.h && y + g.pinH > g.top;
+    if (!visible && !filmOn) return;
     const dist = distOf(cur);
-    const pos = frameAt(dist);
-    if (Math.abs(pos - painter.shown) > 0.004) painter.paint(pos);
+    const want = frameAt(dist);
+    store.aim(painter.shown >= 0 ? painter.shown : want, want > painter.shown + 0.01 ? 1 : want < painter.shown - 0.01 ? -1 : 0);   // a janela anda com a câmera, não com o alvo
+    let pos = store.reach(painter.shown, want);
+    // depois de esperar um quadro, a câmera recupera em velocidade limitada, nunca num salto
+    if (pos >= 0 && painter.shown >= 0) { const m = MAX_STEP * dt / 16.67; pos = clamp(pos, painter.shown - m, painter.shown + m); }
+    if (pos >= 0 && Math.abs(pos - painter.shown) > 0.004) painter.paint(pos);
+    // câmera segurando à espera de quadros: aviso discreto só se passar de meio segundo
+    const held = painter.shown < 0 || Math.abs(want - painter.shown) > 1.5;
+    heldSince = held ? heldSince || now : 0;
+    css(buf, 'opacity', heldSince && now - heldSince > 500 ? '1' : '0');
 
     const heroOut = smooth(0.02, 0.065, cur);
-    hero.style.opacity = 1 - heroOut;
-    hero.style.transform = `translateY(${-24 * heroOut}px)`;
-    hero.style.visibility = heroOut > 0.99 ? 'hidden' : '';
-    room.style.opacity = smooth(0.065, 0.095, cur) * (1 - smooth(0.85, 0.88, cur));
-    finale.style.opacity = smooth(0.88, 0.92, cur);
-    finale.style.visibility = cur > 0.87 ? '' : 'hidden';
-    finale.style.pointerEvents = cur > 0.9 ? 'auto' : 'none';
-    apron.style.opacity = smooth(0.9, 1, cur);
+    css(hero, 'opacity', String(1 - heroOut));
+    css(hero, 'transform', `translateY(${(-24 * heroOut).toFixed(1)}px)`);
+    css(hero, 'visibility', heroOut > 0.99 ? 'hidden' : '');
+    css(room, 'opacity', (smooth(0.065, 0.095, cur) * (1 - smooth(0.85, 0.88, cur))).toFixed(3));
+    css(finale, 'opacity', smooth(0.88, 0.92, cur).toFixed(3));
+    css(finale, 'visibility', cur > 0.87 ? '' : 'hidden');
+    css(finale, 'pointerEvents', cur > 0.9 ? 'auto' : 'none');
+    css(apron, 'opacity', smooth(0.9, 1, cur).toFixed(3));
     const ri = CONTENT.rooms.findIndex((r) => dist >= r.from && dist < r.to);
     if (ri !== lastRoom && ri >= 0) {
       lastRoom = ri;
       rName.textContent = CONTENT.rooms[ri].name;
       rNote.textContent = CONTENT.rooms[ri].note;
     }
-    requestAnimationFrame(tick);
-  };
-  requestAnimationFrame(tick);
+  });
 })();
 
 /* ===== Quartos: um carrossel por quarto ===== */
@@ -476,7 +573,7 @@ const headerTick = () => {
     const count = el.querySelector('.rm__count b');
     const view = el.querySelector('.car__view');
     const playBtn = el.querySelector('.rm__btn--play');
-    let idx = 0, elapsed = 0, last = performance.now(), visible = false, hover = false, userPaused = false, touchUntil = 0, capT = 0;
+    let idx = 0, elapsed = 0, visible = false, hover = false, userPaused = false, touchUntil = 0, capT = 0;
 
     const setPaused = (v) => {
       userPaused = v;
@@ -490,22 +587,22 @@ const headerTick = () => {
       clearTimeout(capT);
       cap.classList.add('is-swap');
       count.textContent = pad(n + 1);
-      idx = n; elapsed = 0;
+      idx = n; elapsed = 0; el._dirty = true;
       capT = setTimeout(() => { cap.textContent = r.photos[idx][1]; cap.classList.remove('is-swap'); }, reduce ? 0 : 350);
     };
-    const loop = (now) => {
-      const dt = now - last; last = now;
-      const running = visible && !hover && !userPaused && now > touchUntil && !reduce && multi;
+    const paintTicks = (p) => ticks.forEach((tk, i) => {
+      css(tk.firstChild, 'transform', `scaleX(${i < idx ? 1 : i === idx ? p.toFixed(3) : 0})`);
+      css(tk.firstChild, 'opacity', i < idx ? '0.45' : '1');
+    });
+    let lastP = -1;
+    loops.push((now, dt) => {
+      if (!visible) return;                   // fora da tela: nada a fazer
+      const running = !hover && !userPaused && now > touchUntil && !reduce && multi;
       if (running) elapsed += dt;
       const p = Math.min(1, elapsed / DWELL);
-      ticks.forEach((tk, i) => {
-        tk.firstChild.style.transform = `scaleX(${i < idx ? 1 : i === idx ? p : 0})`;
-        tk.firstChild.style.opacity = i < idx ? 0.45 : 1;
-      });
+      if (p !== lastP || el._dirty) { lastP = p; el._dirty = false; paintTicks(p); }
       if (running && p >= 1) go(idx + 1);
-      requestAnimationFrame(loop);
-    };
-    requestAnimationFrame(loop);
+    });
 
     el.querySelectorAll('.rm__btn[data-dir]').forEach((b) => b.addEventListener('click', () => go(idx + Number(b.dataset.dir))));
     if (playBtn) playBtn.addEventListener('click', () => setPaused(!userPaused));
@@ -548,48 +645,54 @@ const headerTick = () => {
   catch (e) { pin.style.backgroundImage = 'url(frames_condo/d/f001.webp)'; stage.style.height = '100svh'; return; }
 
   const COUNT = meta.count, BEATS = meta.beats;
+  const g = track(stage);
   stage.querySelector('[data-list="condo"]').innerHTML = BEATS.map((b) => `<li>${b.caption}</li>`).join('');
   const canvas = stage.querySelector('.film');
   const head = stage.querySelector('.chead'), cap = stage.querySelector('.ccap'), capName = cap.querySelector('.ccap__name');
   const apron = stage.querySelector('.apron'), topFade = stage.querySelector('.ctop');
-  let painter;
-  const store = frameStore(COUNT, 'frames_condo', (i) => {
-    if (painter.shown < 0 || Math.floor(painter.shown) === i) painter.paint(Math.max(0, painter.shown));
-  });
-  painter = canvasPainter(canvas, store, COUNT);
+  const store = frameStore(COUNT, 'frames_condo');
+  const painter = canvasPainter(canvas, store, COUNT);
 
-  // só começa a baixar quando o visitante se aproxima da seção
-  new IntersectionObserver(([e]) => { if (e.isIntersecting) { painter.size(); store.start(); } }, { rootMargin: '60% 0px' }).observe(stage);
-  let rt; new ResizeObserver(() => { painter.size(); painter.paint(Math.max(0, painter.shown)); if (store.set) { clearTimeout(rt); rt = setTimeout(store.start, 250); } }).observe(canvas);
+  // só começa a baixar quando o visitante se aproxima da seção (o filme da casa tem prioridade)
+  new IntersectionObserver(([e]) => { if (e.isIntersecting) { store.start(); painter.size(); } }, { rootMargin: '150% 0px' }).observe(stage);
+  let rt; new ResizeObserver(() => { painter.size(); painter.repaint(); if (store.set) { clearTimeout(rt); rt = setTimeout(() => { store.start(); painter.size(); }, 250); } }).observe(canvas);
 
-  const progress = () => { const r = stage.getBoundingClientRect(); return clamp(-r.top / (r.height - innerHeight), 0, 1); };
   let cur = 0, lastBeat = -1, capT = 0;
-  const tick = () => {
-    const target = progress();
-    cur = reduce ? target : cur + (target - cur) * 0.09;
+  loops.push((now, dt) => {
+    const target = progressOf(g);
+    cur = follow(cur, target, dt);
     if (Math.abs(target - cur) < 0.00005) cur = target;
-    const r = stage.getBoundingClientRect();
-    if (r.bottom > 0 && r.top < innerHeight) {
-      const pos = clamp(cur / 0.94, 0, 1) * (COUNT - 1);   // segura o último quadro no fim
-      if (Math.abs(pos - painter.shown) > 0.004) painter.paint(pos);
-      const out = smooth(0.05, 0.11, cur);
-      head.style.opacity = 1 - out;
-      head.style.transform = `translateY(${-20 * out}px)`;
-      cap.style.opacity = smooth(0.08, 0.12, cur) * (1 - smooth(0.95, 1, cur));
-      apron.style.opacity = smooth(0.93, 1, cur);
-      topFade.style.opacity = 1 - smooth(0, 0.035, cur);
-      let bi = 0; BEATS.forEach((b, k) => { if (pos >= b.start + 7) bi = k; });
-      if (bi !== lastBeat) {
-        const first = lastBeat === -1; lastBeat = bi;
-        const set = () => { capName.textContent = BEATS[lastBeat].caption; cap.classList.remove('is-swap'); };
-        clearTimeout(capT);
-        if (first || reduce) set(); else { cap.classList.add('is-swap'); capT = setTimeout(set, 260); }
-      }
+    const y = scrollY;
+    if (!store.set || y + g.pinH * 2 < g.top || y > g.top + g.h) return;
+    const want = clamp(cur / 0.94, 0, 1) * (COUNT - 1);   // segura o último quadro no fim
+    store.aim(painter.shown >= 0 ? painter.shown : want, want > painter.shown + 0.01 ? 1 : want < painter.shown - 0.01 ? -1 : 0);   // a janela anda com a câmera, não com o alvo
+    let pos = store.reach(painter.shown, want);
+    // depois de esperar um quadro, a câmera recupera em velocidade limitada, nunca num salto
+    if (pos >= 0 && painter.shown >= 0) { const m = MAX_STEP * dt / 16.67; pos = clamp(pos, painter.shown - m, painter.shown + m); }
+    if (pos >= 0 && Math.abs(pos - painter.shown) > 0.004) painter.paint(pos);
+    const out = smooth(0.05, 0.11, cur);
+    css(head, 'opacity', (1 - out).toFixed(3));
+    css(head, 'transform', `translateY(${(-20 * out).toFixed(1)}px)`);
+    css(cap, 'opacity', (smooth(0.08, 0.12, cur) * (1 - smooth(0.95, 1, cur))).toFixed(3));
+    css(apron, 'opacity', smooth(0.93, 1, cur).toFixed(3));
+    css(topFade, 'opacity', (1 - smooth(0, 0.035, cur)).toFixed(3));
+    const shown = Math.max(0, painter.shown);
+    let bi = 0; BEATS.forEach((b, k) => { if (shown >= b.start + 7) bi = k; });
+    if (bi !== lastBeat) {
+      const first = lastBeat === -1; lastBeat = bi;
+      const set = () => { capName.textContent = BEATS[lastBeat].caption; cap.classList.remove('is-swap'); };
+      clearTimeout(capT);
+      if (first || reduce) set(); else { cap.classList.add('is-swap'); capT = setTimeout(set, 260); }
     }
-    requestAnimationFrame(tick);
-  };
-  requestAnimationFrame(tick);
+  });
 })();
+
+/* ===== Cabeçalho: claro sobre os filmes, papel no resto ===== */
+loops.push(() => {
+  const y = scrollY + 72;
+  let over = false; geo.forEach((g) => { if (y >= g.top && y < g.top + g.h) over = true; });
+  if (over !== header._film) { header._film = over; header.classList.toggle('is-film', over); }
+});
 
 /* ===== Entradas das seções ===== */
 const io = new IntersectionObserver((es) => es.forEach((e) => { if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } }), { rootMargin: '0px 0px -10% 0px' });
