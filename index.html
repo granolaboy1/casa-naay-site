@@ -288,12 +288,12 @@ const CONTENT = {
   ],
   condoSub: 'Rio lento, prainha, bicicletário e rooftop, a poucos passos da casa.',
   rooms: [
-    // [início, fim] em distância percorrida (0–1, de film.json); nome; nota
-    { from: 0.00, to: 0.12, name: 'Piscina privativa', note: 'Espreguiçadeiras na grama, de frente para as portas de vidro.' },
-    { from: 0.12, to: 0.38, name: 'Entrada pela piscina', note: 'A porta de correr abre direto para a cozinha.' },
-    { from: 0.38, to: 0.51, name: 'Cozinha', note: 'Ilha preta, coifa de inox e nicho de madeira.' },
-    { from: 0.51, to: 0.80, name: 'Jantar', note: 'Mesa de madeira sob o pendente de palha.' },
-    { from: 0.80, to: 1.01, name: 'Sala de estar', note: 'Sofá rosé e cortinas do piso ao teto.' },
+    // [início, fim] em distância percorrida (0–1, de film.json); conferido quadro a quadro em qa/antes/film_sheet.jpg
+    { from: 0.00, to: 0.26, name: 'Piscina privativa', note: 'Espreguiçadeiras na grama, de frente para as portas de vidro.' },
+    { from: 0.26, to: 0.40, name: 'Entrada pela piscina', note: 'A porta de correr abre direto para a cozinha.' },
+    { from: 0.40, to: 0.56, name: 'Cozinha', note: 'Ilha preta, coifa de inox e nicho de madeira.' },
+    { from: 0.56, to: 0.88, name: 'Jantar', note: 'Mesa de madeira sob o pendente de palha.' },
+    { from: 0.88, to: 1.01, name: 'Sala de estar', note: 'Sofá rosé e cortinas do piso ao teto.' },
   ],
 };
 document.querySelectorAll('[data-c]').forEach((el) => (el.textContent = CONTENT[el.dataset.c]));

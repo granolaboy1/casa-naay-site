@@ -8,7 +8,17 @@ Site estático (HTML, CSS e JS num único `index.html`, sem build). A rolagem co
 - `film.json` + `frames/{d,m}/` — filme da casa (quadros WebP; `d` = paisagem, `m` = retrato).
 - `condo.json` + `frames_condo/{d,m}/` — filme do condomínio (paralaxe 2.5D a partir das fotos).
 - `img/quartos/` — fotos dos carrosséis dos quartos.
-- `build_frames.py`, `build_condo.py` — scripts que geraram os quadros (referência; não são necessários para servir o site).
+- `build_frames.py`, `build_condo.py`, `build_quartos.py` — scripts que geraram os quadros e as fotos (referência; não são necessários para servir o site).
+
+## Nitidez
+
+As fotos chegaram pelo WhatsApp (960×1280). Todas as imagens passaram pelo Real-ESRGAN (`realesrgan-x4plus`, grátis, roda local na GPU), misturado com a ampliação comum para não ficar com aspecto de pintura:
+
+- filme da casa: 1920×1080 (paisagem) e 720×1280 (retrato), WebP q80;
+- condomínio: fotos ampliadas 4× antes do movimento 2.5D, saída 1920×1080 e 720×1280, WebP q80;
+- quartos: 1,5× do original, WebP q84.
+
+Peso aproximado: filme da casa 45 MB, condomínio 82 MB (o navegador baixa só a versão do aparelho: paisagem ou retrato).
 
 ## Rodar localmente
 

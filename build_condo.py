@@ -4,7 +4,7 @@ Para cada foto: mapa de profundidade (Depth Anything V2 small, ONNX, local) -> c
 devagar com paralaxe (perto anda mais que longe). As tomadas se emendam em movimento, sem parar:
 a última parte de uma tomada e o começo da seguinte se misturam enquanto a câmera ainda avança.
 
-Saída: site/frames_condo/d (1600x900) e site/frames_condo/m (720x1280) em WebP + condo.json
+Saída: site/frames_condo/d (1920x1080) e site/frames_condo/m (720x1280) em WebP + condo.json
 """
 import json
 import sys
@@ -34,6 +34,25 @@ SHOTS = [
 PER_SHOT = 64        # quadros por tomada
 BLEND = 14           # quadros em que duas tomadas se sobrepõem, ainda em movimento
 PUSH = 0.16          # avanço total da câmera por tomada (zoom no plano mais próximo)
+
+# nitidez: fotos do WhatsApp (960x1280) ampliadas 4x com Real-ESRGAN (grátis, local),
+# misturadas com a ampliação comum para não ficar com cara de pintura
+ESRGAN = Path(r"C:/Users/grano/AppData/Local/Temp/esrgan/up")   # saída do realesrgan-x4plus por foto
+HIRES = SITE.parent / "hires" / "condo"
+MIX = 0.8
+
+
+def hires(key, small):
+    out = HIRES / f"{key}.png"
+    if out.exists():
+        return cv2.cvtColor(cv2.imread(str(out)), cv2.COLOR_BGR2RGB)
+    up = cv2.cvtColor(cv2.imread(str(ESRGAN / f"{key}.png")), cv2.COLOR_BGR2RGB)
+    base = cv2.resize(small, (up.shape[1], up.shape[0]), interpolation=cv2.INTER_LANCZOS4)
+    big = cv2.addWeighted(up, MIX, base, 1 - MIX, 0)
+    HIRES.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out), cv2.cvtColor(big, cv2.COLOR_RGB2BGR))
+    return big
+
 
 sess = ort.InferenceSession(str(MODEL), providers=["CPUExecutionProvider"])
 inp = sess.get_inputs()[0].name
@@ -79,7 +98,7 @@ def render(img, dep, n, out_w, out_h, dx, dy):
         oy = dy * t * out_h * (0.4 + 0.6 * dep_o)
         mx = ((xs - cx - ox) / z) * sx_base + w / 2
         my = ((ys - cy - oy) / z) * sy_base + h / 2
-        fr = cv2.remap(img, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        fr = cv2.remap(img, mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT)
         frames.append(fr)
     return frames
 
@@ -91,8 +110,9 @@ def build(set_name, out_w, out_h):
         f.unlink()
     seq, beats = [], []
     for k, (key, cap, dx, dy) in enumerate(SHOTS):
-        img = cv2.cvtColor(cv2.imread(str(P[key])), cv2.COLOR_BGR2RGB)
-        dep = depth(img)
+        small = cv2.cvtColor(cv2.imread(str(P[key])), cv2.COLOR_BGR2RGB)
+        img = hires(key, small)
+        dep = cv2.resize(depth(small), (img.shape[1], img.shape[0]), interpolation=cv2.INTER_LINEAR)
         img, dep = crop_to(img, dep, out_w / out_h * 1.0)
         fr = render(img, dep, PER_SHOT, out_w, out_h, dx, dy)
         if seq:
@@ -110,11 +130,11 @@ def build(set_name, out_w, out_h):
             seq.extend(fr)
         beats.append({"key": key, "caption": cap, "start": start})
     for i, fr in enumerate(seq):
-        Image.fromarray(fr).save(out / f"f{i + 1:03d}.webp", quality=74 if set_name == "d" else 72, method=6)
+        Image.fromarray(fr).save(out / f"f{i + 1:03d}.webp", quality=80, method=6)
     return len(seq), beats
 
 
-n_d, beats = build("d", 1600, 900)
+n_d, beats = build("d", 1920, 1080)
 n_m, _ = build("m", 720, 1280)
 assert n_d == n_m
 (SITE / "condo.json").write_text(json.dumps({"count": n_d, "beats": beats}), encoding="utf-8")
