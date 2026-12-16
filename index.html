@@ -68,7 +68,8 @@
   /* stage */
   .stage { position: relative; height: 700svh; }
   .pin { position: sticky; top: 0; height: 100svh; overflow: hidden; background: var(--ink) center / cover no-repeat; }
-  .film { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .film { position: absolute; inset: 0; width: 100%; height: 100%; display: block; opacity: 0; transition: opacity 300ms linear; }
+  .film.on { opacity: 1; }
   .shade { position: absolute; inset: 0; pointer-events: none; background:
       linear-gradient(to right, rgba(7, 8, 11, 0.66) 0%, rgba(7, 8, 11, 0.22) 45%, rgba(7, 8, 11, 0) 70%),
       linear-gradient(to top, rgba(7, 8, 11, 0.62) 0%, rgba(7, 8, 11, 0) 40%); }
@@ -426,12 +427,18 @@ function canvasPainter(canvas, store, count) {
   const ctx = canvas.getContext('2d', { alpha: false });
   const p = { shown: -1 };
   // resolução do canvas = resolução real dos quadros na tela (nunca maior): menos pixels para pintar
+  p.needs = true;                             // precisa pintar de novo (canvas foi limpo)
+  // resolução do canvas = resolução real dos quadros na tela (nunca maior): menos pixels para pintar.
+  // Só redimensiona se o tamanho mudou: redimensionar apaga o canvas.
   p.size = () => {
     const [sw, sh] = SRC[store.set || store.want()];
     const cw = canvas.clientWidth || 1, ch = canvas.clientHeight || 1;
     const d = clamp(Math.min(sw / cw, sh / ch), 1, Math.min(devicePixelRatio || 1, 2));
-    canvas.width = Math.round(cw * d); canvas.height = Math.round(ch * d);
+    const w = Math.round(cw * d), h = Math.round(ch * d);
+    if (w === canvas.width && h === canvas.height) return;
+    canvas.width = w; canvas.height = h;
     ctx.imageSmoothingQuality = 'high';
+    p.needs = true;
   };
   const cover = (img, a) => {
     const w = canvas.width, h = canvas.height, iw = img.width || img.naturalWidth, ih = img.height || img.naturalHeight;
@@ -444,9 +451,11 @@ function canvasPainter(canvas, store, count) {
     const b = store.get(Math.min(count - 1, i + 1));
     if (b && f > 0.02) cover(b, f);       // mistura de subquadro: rolagem lenta continua fluida
     p.shown = b || f <= 0.02 ? pos : i;
+    p.needs = false;
+    if (!p.on) { p.on = true; canvas.classList.add('on'); }   // só aparece depois do primeiro quadro pintado
     return true;
   };
-  p.repaint = () => { if (p.shown >= 0) { const s = p.shown; p.shown = -1; p.paint(s) || (p.shown = s); } };
+  p.repaint = () => { p.needs = true; };
   return p;
 }
 const header = document.querySelector('.top');
@@ -477,6 +486,7 @@ const header = document.querySelector('.top');
   store.start(); painter.size();
   setTimeout(done, 9000);
   let rt; new ResizeObserver(() => { painter.size(); painter.repaint(); clearTimeout(rt); rt = setTimeout(() => { store.start(); painter.size(); }, 250); }).observe(canvas);
+  pin.style.backgroundImage = `url(frames/${store.set}/f001.webp)`;   // foto de capa enquanto o canvas não pinta
 
   // distância (0–1) -> posição fracionária no filme, pela tabela de movimento: velocidade constante
   const frameAt = (dist) => {
@@ -502,7 +512,8 @@ const header = document.querySelector('.top');
     let pos = store.reach(painter.shown, want);
     // depois de esperar um quadro, a câmera recupera em velocidade limitada, nunca num salto
     if (pos >= 0 && painter.shown >= 0) { const m = MAX_STEP * dt / 16.67; pos = clamp(pos, painter.shown - m, painter.shown + m); }
-    if (pos >= 0 && Math.abs(pos - painter.shown) > 0.004) painter.paint(pos);
+    if (pos < 0 && painter.needs && painter.shown >= 0) pos = painter.shown;
+    if (pos >= 0 && (painter.needs || Math.abs(pos - painter.shown) > 0.004)) painter.paint(pos);
     // câmera segurando à espera de quadros: aviso discreto só se passar de meio segundo
     const held = painter.shown < 0 || Math.abs(want - painter.shown) > 1.5;
     heldSince = held ? heldSince || now : 0;
@@ -652,6 +663,7 @@ const header = document.querySelector('.top');
   const apron = stage.querySelector('.apron'), topFade = stage.querySelector('.ctop');
   const store = frameStore(COUNT, 'frames_condo');
   const painter = canvasPainter(canvas, store, COUNT);
+  pin.style.backgroundImage = `url(frames_condo/${store.want()}/f001.webp)`;
 
   // só começa a baixar quando o visitante se aproxima da seção (o filme da casa tem prioridade)
   new IntersectionObserver(([e]) => { if (e.isIntersecting) { store.start(); painter.size(); } }, { rootMargin: '150% 0px' }).observe(stage);
@@ -669,7 +681,8 @@ const header = document.querySelector('.top');
     let pos = store.reach(painter.shown, want);
     // depois de esperar um quadro, a câmera recupera em velocidade limitada, nunca num salto
     if (pos >= 0 && painter.shown >= 0) { const m = MAX_STEP * dt / 16.67; pos = clamp(pos, painter.shown - m, painter.shown + m); }
-    if (pos >= 0 && Math.abs(pos - painter.shown) > 0.004) painter.paint(pos);
+    if (pos < 0 && painter.needs && painter.shown >= 0) pos = painter.shown;
+    if (pos >= 0 && (painter.needs || Math.abs(pos - painter.shown) > 0.004)) painter.paint(pos);
     const out = smooth(0.05, 0.11, cur);
     css(head, 'opacity', (1 - out).toFixed(3));
     css(head, 'transform', `translateY(${(-20 * out).toFixed(1)}px)`);
